@@ -1,0 +1,64 @@
+use strict;
+use warnings;
+use Test::More;
+use JSON::PP qw(decode_json);
+use File::Temp qw(tempdir);
+use File::Path qw(make_path);
+use FindBin;
+use POSIX qw(mkfifo);
+
+my $tmp = tempdir(CLEANUP => 1);
+my $cli = "$FindBin::Bin/../archive-ingest-manifest.pl";
+my ($before,$after) = map { "$tmp/$_" } qw(before after);
+make_path($before, $after, "$after/sub");
+sub write_file {
+    my ($name,$content)=@_;
+    open my $h, '>:raw', $name or die $!;
+    print $h $content;
+    close $h or die $!;
+}
+sub run {
+    open my $p, '-|', $^X, $cli, @_ or die $!;
+    binmode $p, ':raw';
+    my $out = do { local $/; <$p> };
+    close $p;
+    return ($out, $? >> 8);
+}
+write_file("$before/unicode-\xc9\x99.txt", 'unique bytes');
+write_file("$after/sub/renamed.txt", 'unique bytes');
+write_file("$before/previous", 'duplicate');
+write_file("$after/new", 'duplicate');
+write_file("$before/unchanged", 'duplicate');
+write_file("$after/unchanged", 'duplicate');
+write_file("$before/edit", 'old');
+write_file("$after/edit", 'new');
+write_file("$before/remove", 'missing');
+write_file("$after/add", 'extra');
+symlink "$after/add", "$before/filelink" or die $!;
+symlink $after, "$before/dirlink" or die $!;
+mkfifo("$before/fifo",0600) == 0 or die $!;
+my ($old,$status) = run('snapshot',$before);
+is($status,0,'reference snapshot succeeds');
+is((run('snapshot', "$before/"))[0],$old,'snapshot output deterministic');
+my $old_files = decode_json($old)->{files};
+is(scalar keys %$old_files, 5, 'normal files only; skip symlinks and FIFO');
+ok(exists $old_files->{"unicode-\x{259}.txt"}, 'UTF-8 filename survives');
+my ($new,$new_status) = run('snapshot',$after);
+is($new_status,0,'delivery snapshot succeeds');
+write_file("$tmp/old.json", $old);
+write_file("$tmp/new.json", $new);
+my ($report,$diff_status) = run('compare', "$tmp/old.json", "$tmp/new.json");
+is($diff_status,1,'report differences with exit 1');
+my $d = decode_json($report);
+is_deeply($d->{missing},['remove'],'missing file');
+is_deeply($d->{added},['add'],'added file');
+is($d->{changed}[0]{path},'edit','changed path');
+is_deeply([map { [$_->{from},$_->{to}] } @{$d->{moved}}], [["unicode-\x{259}.txt",'sub/renamed.txt']], 'unique match in both manifests');
+is_deeply([map { [$_->{removed},$_->{appeared}] } @{$d->{ambiguous}}], [[['previous'],['new']]], 'unchanged duplicate makes move ambiguous');
+my ($clean,$clean_status) = run('compare', "$tmp/old.json", "$tmp/old.json");
+is($clean_status,0,'same inventory exits 0');
+is_deeply(decode_json($clean), {map { ($_=>[]) } qw(changed missing added moved ambiguous)}, 'no changes');
+write_file("$tmp/invalid.json", '{"version":1,"files":{"../oops":"' . ('0' x 64) . '"}}');
+is((run('compare',"$tmp/old.json","$tmp/invalid.json"))[1],2,'reject unsafe manifest path');
+is((run('snapshot',"$before/dirlink"))[1],2,'reject symlink root');
+done_testing;
